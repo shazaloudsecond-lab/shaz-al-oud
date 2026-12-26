@@ -1,39 +1,62 @@
 import { NextRequest, NextResponse } from "next/server";
-import cloudinary, { deleteFromCloudinary } from "@/lib/cloudinary";
+import sharp from "sharp";
+import { deleteFromCloudinary } from "@/lib/cloudinary";
+import { buildR2Key, deleteFromR2, isR2Url, uploadToR2 } from "@/lib/r2";
 
 export async function POST(req: NextRequest) {
   try {
     const formData = await req.formData();
     const file = formData.get("file") as File | null;
+    const folder = (formData.get("folder") as string | null) || "images";
 
     if (!file) {
       return NextResponse.json({ error: "No file provided" }, { status: 400 });
     }
 
     const arrayBuffer = await file.arrayBuffer();
-    const buffer = Buffer.from(arrayBuffer);
+    const inputBuffer = Buffer.from(arrayBuffer);
 
-    const uploadResponse = await new Promise<any>((resolve, reject) => {
-      cloudinary.uploader
-        .upload_stream(
-          {
-            folder: "shaz-al-oud/hero",
-            resource_type: "image",
-          },
-          (error, result) => {
-            if (error) reject(error);
-            else resolve(result);
-          }
-        )
-        .end(buffer);
+    const mimeType = (file.type || "").toLowerCase();
+    const isSvg = mimeType === "image/svg+xml" || /\.svg$/i.test(file.name);
+    const isGif = mimeType === "image/gif" || /\.gif$/i.test(file.name);
+
+    let outputBuffer: Buffer = inputBuffer;
+    let outputContentType = mimeType || "application/octet-stream";
+    let outputExt = file.name.split(".").pop()?.toLowerCase() || "webp";
+
+    if (!isSvg && !isGif) {
+      try {
+        outputBuffer = await sharp(inputBuffer)
+          .rotate()
+          .resize({
+            width: 1920,
+            height: 1920,
+            fit: "inside",
+            withoutEnlargement: true,
+          })
+          .webp({ quality: 82 })
+          .toBuffer();
+        outputContentType = "image/webp";
+        outputExt = "webp";
+      } catch (sharpErr) {
+        // Fallback to original buffer if sharp cannot decode this format
+        console.warn("Sharp optimization skipped, uploading original:", sharpErr);
+      }
+    }
+
+    const key = buildR2Key(folder, file.name || "image", outputExt);
+    const uploaded = await uploadToR2({
+      buffer: outputBuffer,
+      key,
+      contentType: outputContentType,
     });
 
     return NextResponse.json({
-      url: uploadResponse.secure_url,
-      public_id: uploadResponse.public_id,
+      url: uploaded.url,
+      public_id: uploaded.key,
     });
   } catch (error: any) {
-    console.error("Cloudinary upload error:", error);
+    console.error("R2 upload error:", error);
     return NextResponse.json(
       { error: error?.message || "Failed to upload image" },
       { status: 500 }
@@ -57,13 +80,25 @@ export async function DELETE(req: NextRequest) {
 
     if (targets.length === 0) {
       return NextResponse.json(
-        { error: "No asset URL or public_id provided for deletion" },
+        { error: "No asset URL or key provided for deletion" },
         { status: 400 }
       );
     }
 
     const results = await Promise.all(
-      targets.map((target) => deleteFromCloudinary(target))
+      targets.map(async (target) => {
+        if (isR2Url(target)) {
+          return deleteFromR2(target);
+        }
+        if (
+          target.includes("cloudinary.com") &&
+          process.env.CLOUDINARY_API_KEY &&
+          process.env.CLOUDINARY_API_SECRET
+        ) {
+          return deleteFromCloudinary(target);
+        }
+        return { success: true };
+      })
     );
 
     const allSuccessful = results.every((r) => r.success);
@@ -73,9 +108,9 @@ export async function DELETE(req: NextRequest) {
       results,
     });
   } catch (error: any) {
-    console.error("Cloudinary deletion error:", error);
+    console.error("Media deletion error:", error);
     return NextResponse.json(
-      { error: error?.message || "Failed to delete Cloudinary asset" },
+      { error: error?.message || "Failed to delete media asset" },
       { status: 500 }
     );
   }

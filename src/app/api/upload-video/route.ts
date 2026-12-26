@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import cloudinary from "@/lib/cloudinary";
+import { buildR2Key, uploadToR2 } from "@/lib/r2";
 
 export async function POST(req: NextRequest) {
   try {
@@ -13,27 +13,22 @@ export async function POST(req: NextRequest) {
     const arrayBuffer = await file.arrayBuffer();
     const buffer = Buffer.from(arrayBuffer);
 
-    const uploadResponse = await new Promise<any>((resolve, reject) => {
-      cloudinary.uploader
-        .upload_stream(
-          {
-            folder: "shaz-al-oud/hero-video",
-            resource_type: "video",
-          },
-          (error, result) => {
-            if (error) reject(error);
-            else resolve(result);
-          }
-        )
-        .end(buffer);
+    const ext = file.name.split(".").pop()?.toLowerCase() || "mp4";
+    const contentType = file.type || "video/mp4";
+    const key = buildR2Key("videos", file.name || "video", ext);
+
+    const uploaded = await uploadToR2({
+      buffer,
+      key,
+      contentType,
     });
 
     return NextResponse.json({
-      url: uploadResponse.secure_url,
-      public_id: uploadResponse.public_id,
+      url: uploaded.url,
+      public_id: uploaded.key,
     });
   } catch (error: any) {
-    console.error("Cloudinary video upload error:", error);
+    console.error("R2 video upload error:", error);
     return NextResponse.json(
       { error: error?.message || "Failed to upload video" },
       { status: 500 }
